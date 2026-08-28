@@ -76,6 +76,13 @@ the bar's own configuration rather than here.
 Left click opens the panel, middle click forces a refresh. In the panel, a
 click on any project opens its GitHub repo.
 
+The panel can also be opened from a keybinding, which is what the IPC target is
+for:
+
+```bash
+omarchy-cmd-shell ipc call shipbar-panel toggle
+```
+
 ```bash
 shipbar status              # one JSON object, everything below is derived from it
 shipbar discover            # repos with a deploy link, and what they point at

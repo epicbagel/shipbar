@@ -30,7 +30,7 @@ Panel {
 
   // Which of the two lists is on screen. Archived is a detour, not a mode, so
   // closing the panel always returns it to the live list.
-  property bool showArchived: false
+  property bool showArchived: true
   onOpenedChanged: if (!opened) showArchived = false
 
   readonly property var rows: showArchived ? (ship ? ship.archived : [])
@@ -100,7 +100,7 @@ Panel {
     // the buttons off the bottom of the screen.
     contentHeight: panel.fittedContentHeight(
       headerCol.implicitHeight + footerCol.implicitHeight
-        + Math.max(Style.space(40), root.rows.length * Style.space(46))
+        + Math.max(Style.space(30), list.contentHeight)
         + Style.space(30),
       Style.space(620))
     padding: Style.space(14)

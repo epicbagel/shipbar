@@ -1,0 +1,380 @@
+#!/bin/bash
+
+# omarchy:summary=Watch your GitHub projects and their Vercel and Heroku deploys
+# omarchy:group=shipbar
+# omarchy:args=<status|discover|list|open|doctor>
+# omarchy:examples=shipbar status|shipbar discover --write|shipbar open kith
+
+set -uo pipefail
+
+# Three sources, three very different costs. Local git is free, so it is read
+# every time. GitHub is one batched GraphQL call for every watched repo at once
+# rather than one REST call each. Vercel and Heroku are one call per linked
+# project, so those run in parallel and the whole status still lands in about a
+# second.
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/shipbar"
+CONFIG_FILE="$CONFIG_DIR/config"
+PROJECTS_FILE="$CONFIG_DIR/projects"
+
+ROOT="$HOME/Dev/GitHub"
+TIMEOUT=20
+STALE_DAYS=30
+
+# shellcheck source=/dev/null
+[[ -f $CONFIG_FILE ]] && source "$CONFIG_FILE"
+mkdir -p "$CONFIG_DIR"
+
+have() { command -v "$1" >/dev/null 2>&1; }
+die() { echo "shipbar: $*" >&2; exit 1; }
+have curl || die "curl is not installed"
+have jq || die "jq is not installed"
+have git || die "git is not installed"
+
+# ------------------------------------------------------------- credentials
+# Both tokens are read from the CLI you have already logged in with, so there
+# is nothing to configure and no second copy of a credential to leak. Neither
+# is ever echoed, and both reach curl through stdin rather than argv, where
+# /proc/<pid>/cmdline would expose them to any local process.
+
+vercel_token() {
+  local f t
+  for f in "${XDG_DATA_HOME:-$HOME/.local/share}/com.vercel.cli/auth.json" \
+           "$HOME/.vercel/auth.json"; do
+    [[ -r $f ]] || continue
+    t=$(jq -r '.token // empty' "$f" 2>/dev/null)
+    [[ -n $t ]] && { printf '%s' "$t"; return 0; }
+  done
+  return 1
+}
+
+# The Heroku CLI keeps its token in the system keyring, not on disk, so asking
+# it is the only supported way in. About a second, and only once per run.
+heroku_token() {
+  [[ -n ${HEROKU_API_KEY:-} ]] && { printf '%s' "$HEROKU_API_KEY"; return 0; }
+  have heroku || return 1
+  local t
+  t=$(timeout 15 heroku auth:token 2>/dev/null | tr -d ' \r' | grep -E '^[A-Za-z0-9._-]{20,}$' | tail -1)
+  [[ -n $t ]] && { printf '%s' "$t"; return 0; }
+  return 1
+}
+
+# ----------------------------------------------------------------- linkage
+# What a project directory is attached to, worked out from the files that are
+# already there: git's remotes and the project.json the Vercel CLI writes when
+# you link a directory. Nothing to declare by hand.
+
+links_for() {
+  local dir="$ROOT/$1" repo="" vp="" vo="" ha="" url=""
+  if [[ -d $dir/.git ]]; then
+    url=$(git -C "$dir" remote get-url origin 2>/dev/null)
+    case "$url" in
+    *github.com[:/]*)
+      repo=$(printf '%s' "$url" | sed -E 's#^.*github\.com[:/]+##; s#\.git$##; s#/+$##')
+      [[ $repo =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || repo=""
+      ;;
+    esac
+    # Any remote pointing at git.heroku.com, not just one named "heroku":
+    # a repo deployed to staging and production has two, and either is a
+    # better answer than none.
+    ha=$(git -C "$dir" remote -v 2>/dev/null |
+      sed -n 's#.*git\.heroku\.com[:/]\([A-Za-z0-9-]*\)\.git.*#\1#p' | head -1)
+  fi
+  if [[ -r $dir/.vercel/project.json ]]; then
+    vp=$(jq -r '.projectId // empty' "$dir/.vercel/project.json" 2>/dev/null)
+    vo=$(jq -r '.orgId // empty' "$dir/.vercel/project.json" 2>/dev/null)
+  fi
+  # Unit separator, not tab: tab counts as IFS whitespace, so bash's read
+  # collapses a run of them and a project with no Vercel link would shift its
+  # Heroku app into the Vercel field.
+  printf '%s\037%s\037%s\037%s\n' "$repo" "$vp" "$vo" "$ha"
+}
+
+# ---------------------------------------------------------------- watchlist
+
+seed_projects() {
+  {
+    echo "# Projects shipbar watches, one directory name per line."
+    echo "# Seeded from $ROOT with every repo that has a Vercel or Heroku link."
+    echo "# Add any other repo by name; blank lines and # comments are ignored."
+    echo
+    discover_names
+  } >"$PROJECTS_FILE"
+}
+
+discover_names() {
+  local d name repo vp vo ha
+  for d in "$ROOT"/*/; do
+    [[ -d $d ]] || continue
+    name=$(basename "$d")
+    [[ -d $d/.git ]] || continue
+    IFS=$'\037' read -r repo vp vo ha < <(links_for "$name")
+    [[ -n $vp || -n $ha ]] && printf '%s\n' "$name"
+  done
+}
+
+watched() {
+  [[ -f $PROJECTS_FILE ]] || seed_projects
+  sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$PROJECTS_FILE" 2>/dev/null |
+    grep -v '^$'
+}
+
+# ------------------------------------------------------------------ probes
+
+# One GraphQL call for every watched repo, aliased r0..rN. A repo that has been
+# renamed, deleted, or is simply not visible comes back null while the rest
+# still resolve, which is why this is one query and not a fatal batch.
+github_batch() {
+  local q="" alias owner name n=0
+  while IFS=$'\t' read -r alias owner name; do
+    [[ -n $owner && -n $name ]] || continue
+    q+="  $alias: repository(owner: \"$owner\", name: \"$name\") { nameWithOwner pushedAt url isPrivate defaultBranchRef { name target { ... on Commit { oid committedDate messageHeadline } } } }"$'\n'
+    n=$((n + 1))
+  done
+  (( n == 0 )) && { echo '{}'; return 0; }
+  have gh || { echo '{}'; return 0; }
+  gh api graphql -f query="{
+$q}" 2>/dev/null | jq -c '.data // {}' 2>/dev/null || echo '{}'
+}
+
+vercel_probe() {
+  local pid="$1" org="$2" url out
+  [[ -n ${VERCEL_TOKEN:-} && -n $pid ]] || { echo null; return; }
+  url="https://api.vercel.com/v6/deployments?projectId=$pid&limit=1"
+  [[ -n $org ]] && url+="&teamId=$org"
+  out=$(printf 'header = "Authorization: Bearer %s"\n' "$VERCEL_TOKEN" |
+    curl -s -m "$TIMEOUT" -K - --url "$url" 2>/dev/null)
+  jq -c '(.deployments // [])[0] as $d
+    | if $d == null then null else {
+        state: ($d.readyState // $d.state // "UNKNOWN"),
+        at: (((($d.ready // $d.created) // 0) / 1000) | floor),
+        target: ($d.target // ""),
+        url: ($d.url // ""),
+        branch: ($d.meta.githubCommitRef // ""),
+        message: ($d.meta.githubCommitMessage // "")
+      } end' <<<"${out:-{\}}" 2>/dev/null || echo null
+}
+
+heroku_probe() {
+  local app="$1" out
+  [[ -n ${HEROKU_TOKEN:-} && -n $app ]] || { echo null; return; }
+  out=$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.heroku+json; version=3"\nheader = "Range: created_at ..; order=desc, max=1"\n' "$HEROKU_TOKEN" |
+    curl -s -m "$TIMEOUT" -K - --url "https://api.heroku.com/apps/$app/builds" 2>/dev/null)
+  jq -c 'if (type == "object" and ((.id // "") == "not_found")) then
+      {status: "missing", at: 0, commit: "", by: ""}
+    else
+      (if type == "array" then (.[0] // null) else null end) as $b
+      | if $b == null then null else {
+        status: ($b.status // "unknown"),
+        at: ((($b.updated_at // $b.created_at) | fromdateiso8601?) // 0),
+        commit: (($b.source_blob.version // "") | .[0:8]),
+        by: ($b.user.email // "")
+      } end
+    end' <<<"${out:-[]}" 2>/dev/null || echo null
+}
+
+# Local git: what is here that is not on the remote yet. This is the half a
+# dashboard cannot tell you, and usually the reason a push time looks older
+# than the work you remember doing.
+local_probe() {
+  local dir="$ROOT/$1" dirty=false ahead=0 branch=""
+  if [[ -d $dir/.git ]]; then
+    branch=$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null)
+    [[ -n $(git -C "$dir" status --porcelain 2>/dev/null | head -1) ]] && dirty=true
+    ahead=$(git -C "$dir" rev-list --count '@{u}..HEAD' 2>/dev/null)
+    [[ $ahead =~ ^[0-9]+$ ]] || ahead=0
+  fi
+  jq -cn --argjson dirty "$dirty" --argjson ahead "$ahead" --arg branch "$branch" \
+    '{dirty: $dirty, ahead: $ahead, branch: $branch}'
+}
+
+# ------------------------------------------------------------------ status
+
+cmd_status() {
+  local names=() name
+  while IFS= read -r name; do names+=("$name"); done < <(watched)
+
+  VERCEL_TOKEN=$(vercel_token || echo "")
+  HEROKU_TOKEN=$(heroku_token || echo "")
+  local gh_ok=false
+  have gh && gh auth status >/dev/null 2>&1 && gh_ok=true
+
+  local auth
+  auth=$(jq -cn --argjson github "$gh_ok" \
+    --argjson vercel "$([[ -n $VERCEL_TOKEN ]] && echo true || echo false)" \
+    --argjson heroku "$([[ -n $HEROKU_TOKEN ]] && echo true || echo false)" \
+    '{github: $github, vercel: $vercel, heroku: $heroku}')
+
+  if (( ${#names[@]} == 0 )); then
+    jq -cn --argjson auth "$auth" \
+      '{state: "empty", counts: {total: 0, failed: 0, building: 0, unpushed: 0},
+        lastPush: 0, auth: $auth, projects: []}'
+    return 0
+  fi
+
+  local repos=() vps=() vos=() has=() i=0 repo vp vo ha
+  for name in "${names[@]}"; do
+    IFS=$'\037' read -r repo vp vo ha < <(links_for "$name")
+    repos[i]="$repo"; vps[i]="$vp"; vos[i]="$vo"; has[i]="$ha"
+    i=$((i + 1))
+  done
+
+  local ghinput="" gh_json
+  for i in "${!names[@]}"; do
+    [[ -n ${repos[i]} ]] || continue
+    ghinput+="r$i"$'\t'"${repos[i]%%/*}"$'\t'"${repos[i]##*/}"$'\n'
+  done
+  gh_json=$(printf '%s' "$ghinput" | github_batch)
+
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/shipbar.XXXXXX") || die "cannot create a temp directory"
+  trap 'rm -rf "${tmp:-}" 2>/dev/null' EXIT
+
+  # Every project is probed at once. Vercel and Heroku are each a round trip on
+  # a remote API, so done in series this would take as long as the sum of them.
+  for i in "${!names[@]}"; do
+    (
+      loc=$(local_probe "${names[i]}")
+      ver=$(vercel_probe "${vps[i]}" "${vos[i]}")
+      her=$(heroku_probe "${has[i]}")
+      one=$(jq -c --arg k "r$i" '.[$k] // null' <<<"$gh_json" 2>/dev/null)
+      jq -cn --arg name "${names[i]}" --arg repo "${repos[i]}" \
+        --arg vproj "${vps[i]}" --arg vorg "${vos[i]}" --arg happ "${has[i]}" \
+        --argjson loc "${loc:-null}" --argjson v "${ver:-null}" \
+        --argjson h "${her:-null}" --argjson g "${one:-null}" '
+        {
+          name: $name,
+          repo: (if $g != null then ($g.nameWithOwner // $repo) else $repo end),
+          url: ($g.url // ""),
+          private: ($g.isPrivate // false),
+          found: ($g != null),
+          pushedAt: (($g.pushedAt // "") | fromdateiso8601? // 0),
+          branch: ($g.defaultBranchRef.name // ""),
+          message: ($g.defaultBranchRef.target.messageHeadline // ""),
+          commit: (($g.defaultBranchRef.target.oid // "") | .[0:8]),
+          local: $loc,
+          vercel: (if $v == null then null else $v + {project: $vproj, org: $vorg} end),
+          heroku: (if $h == null then null else $h + {app: $happ} end)
+        }
+        | . as $p
+        | (($p.vercel.state // "") | ascii_downcase) as $vs
+        | (($p.heroku.status // "") | ascii_downcase) as $hs
+        | $p + {
+            state: (
+              if ($vs == "error" or $vs == "canceled" or $hs == "failed") then "failed"
+              elif ($vs == "building" or $vs == "queued" or $vs == "initializing" or $hs == "pending") then "building"
+              elif (($p.local.ahead // 0) > 0) then "unpushed"
+              else "ok" end),
+            deployedAt: ([($p.vercel.at // 0), ($p.heroku.at // 0)] | max)
+          }' >"$tmp/$i.json" 2>/dev/null
+    ) &
+  done
+  wait
+
+  jq -sc --argjson auth "$auth" --argjson staleDays "$STALE_DAYS" '
+    sort_by(-(.pushedAt // 0)) as $ps
+    | ([$ps[] | select(.state == "failed")] | length) as $failed
+    | ([$ps[] | select(.state == "building")] | length) as $building
+    | ([$ps[] | select(.state == "unpushed")] | length) as $unpushed
+    | {
+        state: (
+          if $failed > 0 then "failed"
+          elif $building > 0 then "building"
+          elif $unpushed > 0 then "unpushed"
+          else "ok" end),
+        counts: {total: ($ps | length), failed: $failed, building: $building, unpushed: $unpushed},
+        lastPush: ([$ps[].pushedAt] | max // 0),
+        staleDays: $staleDays,
+        auth: $auth,
+        projects: $ps
+      }' "$tmp"/*.json 2>/dev/null
+  rm -rf "$tmp"
+  trap - EXIT
+}
+
+# ----------------------------------------------------------------- commands
+
+cmd_discover() {
+  local write=false
+  [[ ${1:-} == --write ]] && write=true
+  if $write; then
+    seed_projects
+    echo "wrote $PROJECTS_FILE"
+    watched | sed 's/^/  /'
+    return 0
+  fi
+  local name repo vp vo ha
+  printf '%-26s %-28s %-10s %s\n' PROJECT REPO VERCEL HEROKU
+  while IFS= read -r name; do
+    IFS=$'\037' read -r repo vp vo ha < <(links_for "$name")
+    printf '%-26s %-28s %-10s %s\n' "$name" "${repo:--}" \
+      "$([[ -n $vp ]] && echo yes || echo -)" "${ha:--}"
+  done < <(discover_names)
+}
+
+cmd_list() {
+  local name repo vp vo ha
+  printf '%-26s %-28s %-10s %s\n' PROJECT REPO VERCEL HEROKU
+  while IFS= read -r name; do
+    IFS=$'\037' read -r repo vp vo ha < <(links_for "$name")
+    printf '%-26s %-28s %-10s %s\n' "$name" "${repo:--}" \
+      "$([[ -n $vp ]] && echo yes || echo -)" "${ha:--}"
+  done < <(watched)
+}
+
+# Vercel's dashboard is addressed by team slug and project name, neither of
+# which is in the linked project.json, so the slug is resolved on demand. Only
+# ever on a click, never on the polling path.
+vercel_dashboard() {
+  local org="$1" proj_name="$2" slug=""
+  VERCEL_TOKEN=$(vercel_token || echo "")
+  if [[ -n $VERCEL_TOKEN && -n $org ]]; then
+    slug=$(printf 'header = "Authorization: Bearer %s"\n' "$VERCEL_TOKEN" |
+      curl -s -m "$TIMEOUT" -K - --url "https://api.vercel.com/v2/teams/$org" 2>/dev/null |
+      jq -r '.slug // empty' 2>/dev/null)
+  fi
+  [[ -n $slug && -n $proj_name ]] && echo "https://vercel.com/$slug/$proj_name" && return 0
+  echo "https://vercel.com/dashboard"
+}
+
+cmd_open() {
+  local name="${1:-}" where="${2:-github}" repo vp vo ha target=""
+  [[ -n $name ]] || die "usage: shipbar open <project> [github|vercel|heroku]"
+  IFS=$'\037' read -r repo vp vo ha < <(links_for "$name")
+  case "$where" in
+  github) [[ -n $repo ]] && target="https://github.com/$repo" ;;
+  vercel)
+    [[ -n $vp ]] || die "$name has no Vercel link"
+    target=$(vercel_dashboard "$vo" "$(jq -r '.projectName // empty' "$ROOT/$name/.vercel/project.json" 2>/dev/null)")
+    ;;
+  heroku) [[ -n $ha ]] && target="https://dashboard.heroku.com/apps/$ha" ;;
+  *) die "unknown target '$where' (github, vercel or heroku)" ;;
+  esac
+  [[ -n $target ]] || die "$name has no $where link"
+  have xdg-open && setsid -f xdg-open "$target" >/dev/null 2>&1
+  echo "$target"
+}
+
+cmd_doctor() {
+  echo "shipbar diagnostics"
+  printf '  root          %s\n' "$ROOT"
+  printf '  config        %s\n' "$([[ -f $CONFIG_FILE ]] && echo "$CONFIG_FILE" || echo 'defaults (no config file)')"
+  printf '  projects      %s (%s watched)\n' "$PROJECTS_FILE" "$(watched | wc -l)"
+  printf '  gh            %s\n' "$(have gh && (gh auth status >/dev/null 2>&1 && echo 'logged in' || echo 'installed, not logged in') || echo MISSING)"
+  printf '  vercel token  %s\n' "$(vercel_token >/dev/null 2>&1 && echo 'found (not shown)' || echo 'none')"
+  printf '  heroku token  %s\n' "$(heroku_token >/dev/null 2>&1 && echo 'found (not shown)' || echo 'none')"
+  echo
+  cmd_status | jq .
+}
+
+case "${1:-status}" in
+status) cmd_status ;;
+discover) shift; cmd_discover "$@" ;;
+list) cmd_list ;;
+open) shift; cmd_open "$@" ;;
+doctor) cmd_doctor ;;
+*)
+  echo "usage: shipbar <status|discover [--write]|list|open <project> [github|vercel|heroku]|doctor>" >&2
+  exit 2
+  ;;
+esac

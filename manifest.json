@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.epicbagel.shipbar",
+  "name": "Shipbar",
+  "version": "0.1.0",
+  "author": "Jon",
+  "license": "MIT",
+  "description": "Watch your project directory from the Omarchy bar: when each repo was last pushed, and what Vercel and Heroku did with it.",
+  "homepage": "https://github.com/epicbagel/shipbar",
+  "kinds": [
+    "service",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Shipbar",
+    "description": "Last push, plus Vercel and Heroku build state, for the projects you choose to watch.",
+    "category": "Developer Tools",
+    "aliases": [
+      "ship",
+      "deploy",
+      "github",
+      "vercel",
+      "heroku"
+    ],
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showLabel": true,
+      "pollSeconds": 180,
+      "activePollSeconds": 20,
+      "notifications": true,
+      "warnUnpushed": false
+    },
+    "schema": [
+      {
+        "key": "showLabel",
+        "type": "boolean",
+        "label": "Show the age on the bar",
+        "defaultValue": true,
+        "description": "Off leaves just the icon, coloured by state."
+      },
+      {
+        "key": "pollSeconds",
+        "type": "integer",
+        "label": "Refresh every (seconds)",
+        "min": 30,
+        "max": 900,
+        "step": 30,
+        "defaultValue": 180,
+        "description": "Each refresh is one batched GitHub query plus a call per linked Vercel and Heroku project, so this is deliberately slower than a local poll."
+      },
+      {
+        "key": "activePollSeconds",
+        "type": "integer",
+        "label": "Refresh while building (seconds)",
+        "min": 5,
+        "max": 120,
+        "step": 5,
+        "defaultValue": 20,
+        "description": "A faster poll used only while a deployment is queued or building."
+      },
+      {
+        "key": "notifications",
+        "type": "boolean",
+        "label": "Notify on finished builds",
+        "defaultValue": true,
+        "description": "Notify when a build that was seen running goes on to fail or succeed."
+      },
+      {
+        "key": "warnUnpushed",
+        "type": "boolean",
+        "label": "Treat unpushed commits as worth flagging",
+        "defaultValue": false,
+        "description": "Off by default. Commits you have not pushed are shown in the panel either way; this only decides whether they colour the bar."
+      }
+    ]
+  }
+}

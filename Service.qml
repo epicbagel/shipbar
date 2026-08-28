@@ -52,8 +52,51 @@ Item {
     Quickshell.execDetached([bin].concat(args))
   }
   function openProject(name, where) { run(["open", String(name), String(where || "github")]) }
-  function archive(name) { run(["archive", String(name)]); settle.restart() }
-  function unarchive(name) { run(["unarchive", String(name)]); settle.restart() }
+  // Both of these move the row locally before the command has finished, so the
+  // click lands at once. A status run takes seconds; without this, clicking the
+  // archive control looks like it did nothing at all. The next status is the
+  // authority and will correct anything this got wrong.
+  function archive(name) {
+    run(["archive", String(name)])
+    var keep = [], moved = null
+    for (var i = 0; i < projects.length; i++) {
+      if (String(projects[i].name) === String(name)) moved = projects[i]
+      else keep.push(projects[i])
+    }
+    if (moved) { projects = keep; archived = archived.concat([moved]); recount() }
+    settle.restart()
+  }
+
+  function unarchive(name) {
+    run(["unarchive", String(name)])
+    var keep = [], moved = null
+    for (var i = 0; i < archived.length; i++) {
+      if (String(archived[i].name) === String(name)) moved = archived[i]
+      else keep.push(archived[i])
+    }
+    if (moved) { archived = keep; projects = projects.concat([moved]); recount() }
+    settle.restart()
+  }
+
+  // Derive the headline numbers from whatever is currently in `projects`, so an
+  // archived project stops colouring the bar the moment it is archived.
+  function recount() {
+    var f = 0, b = 0, u = 0, lp = 0
+    for (var i = 0; i < projects.length; i++) {
+      var st = projectState(projects[i])
+      if (st === "failed") f++
+      else if (st === "building") b++
+      else if (st === "unpushed") u++
+      var at = Number(projects[i].pushedAt) || 0
+      if (at > lp) lp = at
+    }
+    total = projects.length
+    failedCount = f; buildingCount = b; unpushedCount = u
+    archivedCount = archived.length
+    lastPush = lp
+    state = total === 0 ? "empty"
+          : f > 0 ? "failed" : b > 0 ? "building" : u > 0 ? "unpushed" : "ok"
+  }
 
   // The list files are rewritten by the command, so the next status has to come
   // from disk rather than from what is already in memory.

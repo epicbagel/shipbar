@@ -7,7 +7,12 @@ import qs.Ui
 Panel {
   id: root
   moduleName: "io.github.epicbagel.shipbar"
-  manageIpc: false
+
+  // The base class hands the panel open/close/toggle over IPC, which is what
+  // makes it bindable to a key. A target of its own, because the service
+  // already answers to "shipbar" and two handlers cannot share one name.
+  ipcTarget: "shipbar-panel"
+  manageIpc: true
 
   readonly property var ship: bar && bar.shell ? bar.shell.serviceFor(moduleName) : null
 

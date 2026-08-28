@@ -58,6 +58,23 @@ $EDITOR ~/.config/shipbar/projects
 Any repo can go in it, deployment link or not; one without a link simply shows
 its push time.
 
+## Hiding projects
+
+A directory of eighty repos is not eighty things you want polled every few
+minutes. Hover a project in the panel and click the `×` to archive it: it stays
+in the watchlist and keeps its push time, but stops costing a call to Vercel and
+Heroku. The `Archived (n)` button switches to that list, where `↺` restores one.
+
+```bash
+shipbar archive nokoku vantage
+shipbar unarchive vantage
+shipbar archived
+```
+
+Archived projects are deliberately not polled, so a build that fails in one will
+not colour the bar or raise a notification. That is the trade being made: fewer
+projects asked about, less to pay for asking.
+
 ## Configuration
 
 `~/.config/shipbar/config` is sourced as bash and is optional:
@@ -87,7 +104,10 @@ omarchy-cmd-shell ipc call shipbar-panel toggle
 shipbar status              # one JSON object, everything below is derived from it
 shipbar discover            # repos with a deploy link, and what they point at
 shipbar discover --write    # seed ~/.config/shipbar/projects
-shipbar list                # what is currently watched
+shipbar list                # what is watched, and which are archived
+shipbar archive <project>   # stop polling it, keep it listed
+shipbar unarchive <project> # start polling it again
+shipbar archived            # just the archived names
 shipbar open kith vercel    # github (default), vercel, or heroku
 shipbar doctor
 ```
@@ -115,11 +135,23 @@ A Heroku remote can outlive the app it points at. Rather than rendering that
 identically to "this project has no Heroku", a linked app the API cannot find
 is reported as `missing`, so a stale remote is visible instead of silent.
 
-Refreshing costs one batched GitHub GraphQL query for every watched repo at
-once, plus one call per linked Vercel and Heroku project, all issued in
-parallel. That is why the default poll is three minutes rather than seconds,
-and why there is a separate, faster interval used only while something is
-actually building.
+Refreshing costs GitHub queries for every watched repo, plus one call per linked
+Vercel and Heroku project, all issued in parallel up to `PARALLEL` at a time.
+That is why the default poll is three minutes rather than seconds, and why there
+is a separate, faster interval used only while something is actually building.
+
+GitHub resolves aliases within one GraphQL query in series, so a single query
+covering seventy repositories took 5.4s while three concurrent queries of
+twenty-four each took 1.5s for the same seventy. Repositories are therefore
+fanned out in chunks of `GH_CHUNK` rather than sent as one large request. On
+this machine eighty watched projects refresh in about 5.7s, and nine in about
+3.4s.
+
+`gh` exits non-zero when any single repository in a query cannot be resolved —
+renamed, deleted, or invisible to the token — even though every other alias in
+the same response came back fine. Its exit code is therefore ignored and the
+body parsed: those repositories are reported as `not found` on their own row
+instead of costing every other project its status.
 
 Tokens are read from the Vercel CLI's `auth.json` and, because the Heroku CLI
 keeps its own in the system keyring, from `heroku auth:token`. Neither is

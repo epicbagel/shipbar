@@ -30,7 +30,7 @@ Panel {
 
   // Which of the two lists is on screen. Archived is a detour, not a mode, so
   // closing the panel always returns it to the live list.
-  property bool showArchived: true
+  property bool showArchived: false
   onOpenedChanged: if (!opened) showArchived = false
 
   readonly property var rows: showArchived ? (ship ? ship.archived : [])

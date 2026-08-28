@@ -95,8 +95,14 @@ Item {
   }
 
   // ------------------------------------------------------------------ status
+  property bool refreshQueued: false
+
   function refresh() {
-    if (!bin || proc.running) return
+    if (!bin) return
+    // A full status takes seconds. Dropping a refresh that arrives during one
+    // means an archive appears to do nothing until the next poll, so the
+    // request is remembered and replayed instead.
+    if (proc.running) { refreshQueued = true; return }
     proc.command = [bin, "status"]
     proc.running = true
   }
@@ -143,6 +149,10 @@ Item {
 
   Process {
     id: proc
+    onRunningChanged: if (!running && root.refreshQueued) {
+      root.refreshQueued = false
+      Qt.callLater(root.refresh)
+    }
     stdout: StdioCollector {
       onStreamFinished: {
         var s
@@ -174,7 +184,7 @@ Item {
     function status(): string {
       return JSON.stringify({ state: root.state, total: root.total,
                               failed: root.failedCount, building: root.buildingCount,
-                              unpushed: root.unpushedCount })
+                              unpushed: root.unpushedCount, archived: root.archivedCount })
     }
     function refresh(): string { root.refresh(); return "ok" }
     function archive(name: string): string { root.archive(name); return "ok" }

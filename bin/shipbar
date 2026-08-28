@@ -3,7 +3,7 @@
 # omarchy:summary=Watch your GitHub projects and their Vercel and Heroku deploys
 # omarchy:group=shipbar
 # omarchy:args=<status|discover|list|archive|unarchive|archived|open|doctor>
-# omarchy:examples=shipbar status|shipbar archive nokoku|shipbar open kith
+# omarchy:examples=shipbar status|shipbar archive marketing-site|shipbar open storefront
 
 set -uo pipefail
 

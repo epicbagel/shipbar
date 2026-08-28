@@ -4,6 +4,8 @@ Watch the projects you actually care about from the [Omarchy](https://omarchy.or
 bar: when each repo was last pushed, and what [Vercel](https://vercel.com) and
 [Heroku](https://heroku.com) then did with it.
 
+![Shipbar](preview.png)
+
 ## Why
 
 A project directory is a poor status board. `git log` tells you what you did
@@ -65,9 +67,11 @@ minutes. Hover a project in the panel and click the `×` to archive it: it stays
 in the watchlist and keeps its push time, but stops costing a call to Vercel and
 Heroku. The `Archived (n)` button switches to that list, where `↺` restores one.
 
+![Archived projects](preview-archived.png)
+
 ```bash
-shipbar archive nokoku vantage
-shipbar unarchive vantage
+shipbar archive marketing-site prototype
+shipbar unarchive prototype
 shipbar archived
 ```
 
@@ -108,7 +112,7 @@ shipbar list                # what is watched, and which are archived
 shipbar archive <project>   # stop polling it, keep it listed
 shipbar unarchive <project> # start polling it again
 shipbar archived            # just the archived names
-shipbar open kith vercel    # github (default), vercel, or heroku
+shipbar open storefront vercel  # github (default), vercel, or heroku
 shipbar doctor
 ```
 

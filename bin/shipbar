@@ -2,8 +2,8 @@
 
 # omarchy:summary=Watch your GitHub projects and their Vercel and Heroku deploys
 # omarchy:group=shipbar
-# omarchy:args=<status|discover|list|open|doctor>
-# omarchy:examples=shipbar status|shipbar discover --write|shipbar open kith
+# omarchy:args=<status|discover|list|archive|unarchive|archived|open|doctor>
+# omarchy:examples=shipbar status|shipbar archive nokoku|shipbar open kith
 
 set -uo pipefail
 
@@ -16,10 +16,15 @@ set -uo pipefail
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/shipbar"
 CONFIG_FILE="$CONFIG_DIR/config"
 PROJECTS_FILE="$CONFIG_DIR/projects"
+ARCHIVED_FILE="$CONFIG_DIR/archived"
 
 ROOT="$HOME/Dev/GitHub"
 TIMEOUT=20
 STALE_DAYS=30
+# Probes run concurrently, but not without limit: a hundred projects would
+# otherwise mean two hundred simultaneous curls, which is a good way to be
+# rate limited by all three hosts at once.
+PARALLEL=8
 
 # shellcheck source=/dev/null
 [[ -f $CONFIG_FILE ]] && source "$CONFIG_FILE"
@@ -113,10 +118,59 @@ discover_names() {
   done
 }
 
+# One name per line, # comments allowed. Used for both lists.
+read_list() {
+  sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$1" 2>/dev/null |
+    grep -v '^$'
+}
+
 watched() {
   [[ -f $PROJECTS_FILE ]] || seed_projects
-  sed -e 's/#.*//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' "$PROJECTS_FILE" 2>/dev/null |
-    grep -v '^$'
+  read_list "$PROJECTS_FILE"
+}
+
+# Archived projects stay watched but stop being polled. That is the whole
+# point: the cost of this widget is one round trip per linked project per
+# host, so the only way to make a large directory cheap is to ask about fewer
+# of them. They keep their push time, which rides along in the GitHub query
+# that is already being made, so an archived project still shows when it last
+# moved and can be restored on the strength of that.
+archived_list() { [[ -f $ARCHIVED_FILE ]] && read_list "$ARCHIVED_FILE"; return 0; }
+
+is_archived() {
+  local n="$1" a
+  while IFS= read -r a; do [[ $a == "$n" ]] && return 0; done < <(archived_list)
+  return 1
+}
+
+cmd_archive() {
+  (( $# > 0 )) || die "usage: shipbar archive <project>..."
+  local n
+  touch "$ARCHIVED_FILE"
+  for n in "$@"; do
+    if is_archived "$n"; then
+      echo "already archived: $n"
+    else
+      printf '%s\n' "$n" >>"$ARCHIVED_FILE"
+      echo "archived: $n"
+    fi
+  done
+}
+
+cmd_unarchive() {
+  (( $# > 0 )) || die "usage: shipbar unarchive <project>..."
+  [[ -f $ARCHIVED_FILE ]] || die "nothing is archived"
+  local n tmpf
+  for n in "$@"; do
+    if is_archived "$n"; then
+      tmpf=$(mktemp "${TMPDIR:-/tmp}/shipbar-arch.XXXXXX")
+      grep -vxF "$n" "$ARCHIVED_FILE" >"$tmpf" 2>/dev/null
+      mv "$tmpf" "$ARCHIVED_FILE"
+      echo "restored: $n"
+    else
+      echo "not archived: $n"
+    fi
+  done
 }
 
 # ------------------------------------------------------------------ probes
@@ -124,17 +178,56 @@ watched() {
 # One GraphQL call for every watched repo, aliased r0..rN. A repo that has been
 # renamed, deleted, or is simply not visible comes back null while the rest
 # still resolve, which is why this is one query and not a fatal batch.
+# One repository alias is cheap; seventy in a single query is not, because
+# GitHub resolves them in series. Splitting them into chunks that run at the
+# same time turned 5.4s into 1.5s for the same seventy repos, so this is a
+# fan-out rather than one big request.
+GH_CHUNK=24
+
 github_batch() {
-  local q="" alias owner name n=0
-  while IFS=$'\t' read -r alias owner name; do
-    [[ -n $owner && -n $name ]] || continue
-    q+="  $alias: repository(owner: \"$owner\", name: \"$name\") { nameWithOwner pushedAt url isPrivate defaultBranchRef { name target { ... on Commit { oid committedDate messageHeadline } } } }"$'\n'
-    n=$((n + 1))
-  done
-  (( n == 0 )) && { echo '{}'; return 0; }
+  local lines=() line
+  while IFS= read -r line; do [[ -n $line ]] && lines+=("$line"); done
+  (( ${#lines[@]} == 0 )) && { echo '{}'; return 0; }
   have gh || { echo '{}'; return 0; }
-  gh api graphql -f query="{
-$q}" 2>/dev/null | jq -c '.data // {}' 2>/dev/null || echo '{}'
+
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/shipbar-gh.XXXXXX") || { echo '{}'; return 0; }
+
+  local i=0 chunk=0 slots=0
+  while (( i < ${#lines[@]} )); do
+    (
+      q=""
+      for ((j = i; j < i + GH_CHUNK && j < ${#lines[@]}; j++)); do
+        IFS=$'\t' read -r a o n <<<"${lines[j]}"
+        [[ -n $o && -n $n ]] || continue
+        q+="  $a: repository(owner: \"$o\", name: \"$n\") { nameWithOwner pushedAt url isPrivate defaultBranchRef { name target { ... on Commit { oid committedDate messageHeadline } } } }"$'\n'
+      done
+      [[ -n $q ]] || { echo '{}'; exit 0; }
+      out=$(gh api graphql -f query="{
+$q}" 2>/dev/null)
+      # gh exits non-zero if any single repository in the chunk cannot be
+      # resolved - renamed, deleted, or not visible to this token - even though
+      # every other alias in the same response came back fine. So the exit code
+      # is ignored and the body is parsed: those repos arrive as null and are
+      # reported as "not found" per project, rather than costing everyone else
+      # their status.
+      [[ -n $out ]] || out='{}'
+      jq -c '.data // {}' <<<"$out" 2>/dev/null || echo '{}'
+    ) >"$tmp/$chunk.json" &
+    i=$((i + GH_CHUNK)); chunk=$((chunk + 1))
+    slots=$((slots + 1))
+    if (( slots >= PARALLEL )); then
+      if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+        wait -n 2>/dev/null || true; slots=$((slots - 1))
+      else
+        wait; slots=0
+      fi
+    fi
+  done
+  wait
+
+  jq -sc 'reduce .[] as $o ({}; . + $o)' "$tmp"/*.json 2>/dev/null || echo '{}'
+  rm -rf "$tmp"
 }
 
 vercel_probe() {
@@ -207,15 +300,22 @@ cmd_status() {
 
   if (( ${#names[@]} == 0 )); then
     jq -cn --argjson auth "$auth" \
-      '{state: "empty", counts: {total: 0, failed: 0, building: 0, unpushed: 0},
-        lastPush: 0, auth: $auth, projects: []}'
+      '{state: "empty", counts: {total: 0, failed: 0, building: 0, unpushed: 0, archived: 0},
+        lastPush: 0, auth: $auth, projects: [], archived: []}'
     return 0
   fi
 
-  local repos=() vps=() vos=() has=() i=0 repo vp vo ha
+  local arch_set=() a
+  while IFS= read -r a; do arch_set+=("$a"); done < <(archived_list)
+
+  local repos=() vps=() vos=() has=() arch=() i=0 repo vp vo ha
   for name in "${names[@]}"; do
     IFS=$'\037' read -r repo vp vo ha < <(links_for "$name")
     repos[i]="$repo"; vps[i]="$vp"; vos[i]="$vo"; has[i]="$ha"
+    arch[i]=0
+    for a in ${arch_set[@]+"${arch_set[@]}"}; do
+      [[ $a == "$name" ]] && { arch[i]=1; break; }
+    done
     i=$((i + 1))
   done
 
@@ -232,16 +332,25 @@ cmd_status() {
 
   # Every project is probed at once. Vercel and Heroku are each a round trip on
   # a remote API, so done in series this would take as long as the sum of them.
+  local slots=0 have_wait_n=0
+  (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )) && have_wait_n=1
   for i in "${!names[@]}"; do
     (
       loc=$(local_probe "${names[i]}")
-      ver=$(vercel_probe "${vps[i]}" "${vos[i]}")
-      her=$(heroku_probe "${has[i]}")
-      one=$(jq -c --arg k "r$i" '.[$k] // null' <<<"$gh_json" 2>/dev/null)
+      # An archived project costs nothing beyond the GitHub query already made
+      # for every repo at once, and the local git read, which is free.
+      if [[ ${arch[i]} == 1 ]]; then
+        ver=null; her=null
+      else
+        ver=$(vercel_probe "${vps[i]}" "${vos[i]}")
+        her=$(heroku_probe "${has[i]}")
+      fi
+      one=$(jq -c --arg k "r$i" '.[$k] // null' <<<"$gh_json" 2>/dev/null | head -1)
       jq -cn --arg name "${names[i]}" --arg repo "${repos[i]}" \
         --arg vproj "${vps[i]}" --arg vorg "${vos[i]}" --arg happ "${has[i]}" \
         --argjson loc "${loc:-null}" --argjson v "${ver:-null}" \
-        --argjson h "${her:-null}" --argjson g "${one:-null}" '
+        --argjson h "${her:-null}" --argjson g "${one:-null}" \
+        --argjson archived "$([[ ${arch[i]} == 1 ]] && echo true || echo false)" '
         {
           name: $name,
           repo: (if $g != null then ($g.nameWithOwner // $repo) else $repo end),
@@ -252,6 +361,7 @@ cmd_status() {
           branch: ($g.defaultBranchRef.name // ""),
           message: ($g.defaultBranchRef.target.messageHeadline // ""),
           commit: (($g.defaultBranchRef.target.oid // "") | .[0:8]),
+          archived: $archived,
           local: $loc,
           vercel: (if $v == null then null else $v + {project: $vproj, org: $vorg} end),
           heroku: (if $h == null then null else $h + {app: $happ} end)
@@ -268,25 +378,43 @@ cmd_status() {
             deployedAt: ([($p.vercel.at // 0), ($p.heroku.at // 0)] | max)
           }' >"$tmp/$i.json" 2>/dev/null
     ) &
+    slots=$((slots + 1))
+    if (( slots >= PARALLEL )); then
+      if (( have_wait_n )); then
+        wait -n 2>/dev/null || true
+        slots=$((slots - 1))
+      else
+        wait
+        slots=0
+      fi
+    fi
   done
   wait
 
   jq -sc --argjson auth "$auth" --argjson staleDays "$STALE_DAYS" '
-    sort_by(-(.pushedAt // 0)) as $ps
+    sort_by([
+      (if .state == "failed" then 0 elif .state == "building" then 1 else 2 end),
+      -(.pushedAt // 0)
+    ]) as $all
+    | [$all[] | select(.archived | not)] as $ps
+    | [$all[] | select(.archived)] as $as
     | ([$ps[] | select(.state == "failed")] | length) as $failed
     | ([$ps[] | select(.state == "building")] | length) as $building
     | ([$ps[] | select(.state == "unpushed")] | length) as $unpushed
     | {
         state: (
-          if $failed > 0 then "failed"
+          if ($ps | length) == 0 then "empty"
+          elif $failed > 0 then "failed"
           elif $building > 0 then "building"
           elif $unpushed > 0 then "unpushed"
           else "ok" end),
-        counts: {total: ($ps | length), failed: $failed, building: $building, unpushed: $unpushed},
+        counts: {total: ($ps | length), failed: $failed, building: $building,
+                 unpushed: $unpushed, archived: ($as | length)},
         lastPush: ([$ps[].pushedAt] | max // 0),
         staleDays: $staleDays,
         auth: $auth,
-        projects: $ps
+        projects: $ps,
+        archived: $as
       }' "$tmp"/*.json 2>/dev/null
   rm -rf "$tmp"
   trap - EXIT
@@ -314,12 +442,20 @@ cmd_discover() {
 
 cmd_list() {
   local name repo vp vo ha
-  printf '%-26s %-28s %-10s %s\n' PROJECT REPO VERCEL HEROKU
+  printf '%-26s %-28s %-10s %-20s %s\n' PROJECT REPO VERCEL HEROKU STATE
   while IFS= read -r name; do
     IFS=$'\037' read -r repo vp vo ha < <(links_for "$name")
-    printf '%-26s %-28s %-10s %s\n' "$name" "${repo:--}" \
-      "$([[ -n $vp ]] && echo yes || echo -)" "${ha:--}"
+    printf '%-26s %-28s %-10s %-20s %s\n' "$name" "${repo:--}" \
+      "$([[ -n $vp ]] && echo yes || echo -)" "${ha:--}" \
+      "$(is_archived "$name" && echo archived || echo watched)"
   done < <(watched)
+}
+
+cmd_archived() {
+  local n=0 name
+  while IFS= read -r name; do printf '%s\n' "$name"; n=$((n + 1)); done < <(archived_list)
+  (( n == 0 )) && echo "nothing archived" >&2
+  return 0
 }
 
 # Vercel's dashboard is addressed by team slug and project name, neither of
@@ -359,7 +495,9 @@ cmd_doctor() {
   echo "shipbar diagnostics"
   printf '  root          %s\n' "$ROOT"
   printf '  config        %s\n' "$([[ -f $CONFIG_FILE ]] && echo "$CONFIG_FILE" || echo 'defaults (no config file)')"
-  printf '  projects      %s (%s watched)\n' "$PROJECTS_FILE" "$(watched | wc -l)"
+  printf '  projects      %s (%s watched, %s archived)\n' "$PROJECTS_FILE" \
+    "$(watched | wc -l)" "$(archived_list | wc -l)"
+  printf '  parallelism   %s concurrent probes\n' "$PARALLEL"
   printf '  gh            %s\n' "$(have gh && (gh auth status >/dev/null 2>&1 && echo 'logged in' || echo 'installed, not logged in') || echo MISSING)"
   printf '  vercel token  %s\n' "$(vercel_token >/dev/null 2>&1 && echo 'found (not shown)' || echo 'none')"
   printf '  heroku token  %s\n' "$(heroku_token >/dev/null 2>&1 && echo 'found (not shown)' || echo 'none')"
@@ -371,10 +509,13 @@ case "${1:-status}" in
 status) cmd_status ;;
 discover) shift; cmd_discover "$@" ;;
 list) cmd_list ;;
+archive) shift; cmd_archive "$@" ;;
+unarchive) shift; cmd_unarchive "$@" ;;
+archived) cmd_archived ;;
 open) shift; cmd_open "$@" ;;
 doctor) cmd_doctor ;;
 *)
-  echo "usage: shipbar <status|discover [--write]|list|open <project> [github|vercel|heroku]|doctor>" >&2
+  echo "usage: shipbar <status|discover [--write]|list|archive <project>...|unarchive <project>...|archived|open <project> [github|vercel|heroku]|doctor>" >&2
   exit 2
   ;;
 esac

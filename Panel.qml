@@ -26,7 +26,16 @@ Panel {
 
   // U+F135, a rocket. One identity glyph with state carried by colour, so the
   // widget keeps its shape while builds come and go.
-  readonly property string glyph: "\uf135"
+  readonly property string glyph: ""
+
+  // Which of the two lists is on screen. Archived is a detour, not a mode, so
+  // closing the panel always returns it to the live list.
+  property bool showArchived: false
+  onOpenedChanged: if (!opened) showArchived = false
+
+  readonly property var rows: showArchived ? (ship ? ship.archived : [])
+                                           : (ship ? ship.projects : [])
+  readonly property int archivedCount: ship ? ship.archivedCount : 0
 
   // Settings live on the widget; the service is handed them rather than
   // reaching back into the bar for its own configuration.
@@ -85,91 +94,161 @@ Panel {
     open: root.opened
     popoutSwitching: root.popoutSwitching
     popoutSwitchClosing: root.popoutSwitchClosing
-    contentWidth: Style.space(400)
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(560))
+    contentWidth: Style.space(440)
+    // Sized to the list until it would outgrow the cap, after which the list
+    // scrolls inside a panel that stays put. A hundred projects must not push
+    // the buttons off the bottom of the screen.
+    contentHeight: panel.fittedContentHeight(
+      headerCol.implicitHeight + footerCol.implicitHeight
+        + Math.max(Style.space(40), root.rows.length * Style.space(46))
+        + Style.space(30),
+      Style.space(620))
     padding: Style.space(14)
 
-    Column {
-      id: column
-      width: parent.width
-      spacing: Style.space(12)
+    Item {
+      anchors.fill: parent
 
-      Text {
-        width: parent.width
-        text: root.ship ? root.ship.headline() : "Shipbar"
-        color: root.ship && root.ship.failed ? root.urgent : root.foreground
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.subtitle
-        font.bold: true
-        wrapMode: Text.Wrap
+      Column {
+        id: headerCol
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        spacing: Style.space(12)
+
+        Text {
+          width: parent.width
+          text: {
+            if (!root.ship) return "Shipbar"
+            if (root.showArchived)
+              return root.archivedCount + (root.archivedCount === 1 ? " archived project" : " archived projects")
+            return root.ship.headline()
+          }
+          color: root.ship && root.ship.failed && !root.showArchived ? root.urgent : root.foreground
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.subtitle
+          font.bold: true
+          wrapMode: Text.Wrap
+        }
+
+        PanelSeparator { width: parent.width }
+
+        PanelSectionHeader {
+          text: root.showArchived ? "ARCHIVED" : "PROJECTS"
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+        }
       }
 
-      PanelSeparator { width: parent.width }
-
-      PanelSectionHeader {
-        text: "PROJECTS"
-        foreground: root.foreground
-        fontFamily: root.fontFamily
-      }
-
-      Repeater {
-        model: root.ship ? root.ship.projects : []
+      ListView {
+        id: list
+        anchors.top: headerCol.bottom
+        anchors.topMargin: Style.space(6)
+        anchors.bottom: footerCol.top
+        anchors.bottomMargin: Style.space(10)
+        anchors.left: parent.left
+        anchors.right: parent.right
+        spacing: Style.space(2)
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        interactive: contentHeight > height
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        model: root.rows
 
         // Two lines per project: what it is and when it last moved, then what
-        // the hosts made of it. Click opens the repo on GitHub.
-        Rectangle {
+        // the hosts made of it. Click opens the repo; the affordance on the
+        // right archives it, or restores it when this is the archived list.
+        delegate: Rectangle {
+          id: row
           required property var modelData
-          width: column.width
-          height: rows.implicitHeight + Style.space(8)
+          width: ListView.view.width
+          height: rowCol.implicitHeight + Style.space(8)
           radius: Style.space(4)
-          color: hover.hovered
+          color: rowHover.hovered
                  ? Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.07)
                  : "transparent"
 
-          HoverHandler { id: hover }
+          HoverHandler { id: rowHover }
           TapHandler {
             onTapped: {
-              if (root.ship && modelData) root.ship.openProject(modelData.name, "github")
+              if (root.ship && row.modelData) root.ship.openProject(row.modelData.name, "github")
               root.close()
             }
           }
 
           Column {
-            id: rows
-            width: parent.width - Style.space(8)
+            id: rowCol
             x: Style.space(4)
             y: Style.space(4)
+            width: parent.width - Style.space(8)
             spacing: Style.space(2)
 
-            Row {
+            Item {
               width: parent.width
+              height: nameText.implicitHeight
+
               Text {
-                width: parent.width * 0.62
+                id: nameText
+                anchors.left: parent.left
+                anchors.right: rightSlot.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
                 elide: Text.ElideRight
-                text: modelData ? String(modelData.name) : ""
+                text: row.modelData ? String(row.modelData.name) : ""
                 color: {
-                  if (!modelData) return root.foreground
-                  if (modelData.state === "failed") return root.urgent
-                  if (modelData.state === "building") return Color.accent
+                  if (!row.modelData || root.showArchived) return root.showArchived ? root.dim : root.foreground
+                  if (row.modelData.state === "failed") return root.urgent
+                  if (row.modelData.state === "building") return Color.accent
                   return root.foreground
                 }
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
                 font.bold: true
               }
-              Text {
-                width: parent.width * 0.38
-                horizontalAlignment: Text.AlignRight
-                // A repo the token cannot see reads as "never pushed" unless
-                // the difference is stated, so say so instead.
-                text: {
-                  if (!modelData || !root.ship) return ""
-                  if (!modelData.found) return "not found"
-                  return root.ship.ago(modelData.pushedAt)
+
+              // The age and the archive control share one slot, so revealing
+              // the control on hover does not reflow the row.
+              Item {
+                id: rightSlot
+                z: 2
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: Math.max(ageText.implicitWidth, Style.space(18))
+                height: nameText.implicitHeight
+
+                Text {
+                  id: ageText
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: !rowHover.hovered
+                  // A repo the token cannot see reads as "never pushed" unless
+                  // the difference is stated, so say so instead.
+                  text: {
+                    if (!row.modelData || !root.ship) return ""
+                    if (!row.modelData.found) return "not found"
+                    return root.ship.ago(row.modelData.pushedAt)
+                  }
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.body
                 }
-                color: root.dim
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
+
+                Text {
+                  anchors.right: parent.right
+                  anchors.verticalCenter: parent.verticalCenter
+                  visible: rowHover.hovered
+                  text: root.showArchived ? "↺" : "×"
+                  color: Color.accent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.subtitle
+                }
+
+                TapHandler {
+                  onTapped: {
+                    if (!root.ship || !row.modelData) return
+                    if (root.showArchived) root.ship.unarchive(row.modelData.name)
+                    else root.ship.archive(row.modelData.name)
+                  }
+                }
               }
             }
 
@@ -177,17 +256,19 @@ Panel {
               width: parent.width
               elide: Text.ElideRight
               text: {
-                if (!modelData || !root.ship) return ""
+                if (!row.modelData || !root.ship) return ""
                 var bits = []
-                var d = root.ship.deployWord(modelData)
+                var d = root.ship.deployWord(row.modelData)
                 if (d !== "") bits.push(d)
-                if (modelData.local && modelData.local.ahead > 0)
-                  bits.push(modelData.local.ahead + " unpushed")
-                if (modelData.local && modelData.local.dirty) bits.push("uncommitted")
-                if (bits.length === 0) bits.push(modelData.repo ? String(modelData.repo) : "no remote")
+                if (row.modelData.local && row.modelData.local.ahead > 0)
+                  bits.push(row.modelData.local.ahead + " unpushed")
+                if (row.modelData.local && row.modelData.local.dirty) bits.push("uncommitted")
+                if (bits.length === 0)
+                  bits.push(row.modelData.repo ? String(row.modelData.repo) : "no remote")
                 return bits.join("  ·  ")
               }
-              color: modelData && modelData.state === "failed" ? root.urgent : root.dim
+              color: row.modelData && row.modelData.state === "failed" && !root.showArchived
+                     ? root.urgent : root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
             }
@@ -196,76 +277,112 @@ Panel {
       }
 
       Text {
-        visible: !!root.ship && root.ship.loaded && root.ship.projects.length === 0
-        width: parent.width
-        text: "Nothing watched yet. Run shipbar discover --write to seed the list from your project directory."
+        anchors.top: headerCol.bottom
+        anchors.topMargin: Style.space(14)
+        anchors.left: parent.left
+        anchors.right: parent.right
+        visible: !!root.ship && root.ship.loaded && root.rows.length === 0
+        text: root.showArchived
+              ? "Nothing archived. Hover a project and click × to stop polling it."
+              : "Nothing watched yet. Run shipbar discover --write to seed the list from your project directory."
         color: root.dim
         font.family: root.fontFamily
         font.pixelSize: Style.font.caption
         wrapMode: Text.Wrap
       }
 
-      PanelSeparator { width: parent.width }
+      Column {
+        id: footerCol
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        spacing: Style.space(10)
 
-      // Which of the three sources actually answered. A missing login is the
-      // difference between "nothing is deployed" and "nobody asked".
-      Row {
-        width: parent.width
+        PanelSeparator { width: parent.width }
+
         Text {
-          width: parent.width / 2
-          text: "Signed in to"
+          width: parent.width
+          text: root.showArchived
+                ? "Archived projects keep their push time but are not polled. Click ↺ to restore one."
+                : "Click × on a project to archive it: it stays listed here, but stops costing a call to Vercel and Heroku."
           color: root.dim
           font.family: root.fontFamily
-          font.pixelSize: Style.font.body
+          font.pixelSize: Style.font.caption
+          wrapMode: Text.Wrap
         }
-        Text {
-          width: parent.width / 2
-          horizontalAlignment: Text.AlignRight
-          text: {
-            if (!root.ship) return ""
-            var on = []
-            if (root.ship.githubAuth) on.push("GitHub")
-            if (root.ship.vercelAuth) on.push("Vercel")
-            if (root.ship.herokuAuth) on.push("Heroku")
-            return on.length ? on.join(", ") : "nothing"
-          }
-          color: root.ship && !root.ship.githubAuth ? root.urgent : root.foreground
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.body
-        }
-      }
 
-      Row {
-        width: parent.width
-        spacing: Style.space(6)
-        Button {
-          text: "Refresh"
-          bordered: true
-          foreground: root.foreground
-          accent: Color.accent
-          fontFamily: root.fontFamily
-          onClicked: if (root.ship) root.ship.refresh()
-        }
-        Button {
-          text: "Vercel"
-          bordered: true
-          foreground: root.foreground
-          accent: Color.accent
-          fontFamily: root.fontFamily
-          onClicked: {
-            Quickshell.execDetached(["xdg-open", "https://vercel.com/dashboard"])
-            root.close()
+        // Which of the three sources actually answered. A missing login is the
+        // difference between "nothing is deployed" and "nobody asked".
+        Row {
+          width: parent.width
+          visible: !root.showArchived
+          Text {
+            width: parent.width / 2
+            text: "Signed in to"
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+          }
+          Text {
+            width: parent.width / 2
+            horizontalAlignment: Text.AlignRight
+            text: {
+              if (!root.ship) return ""
+              var on = []
+              if (root.ship.githubAuth) on.push("GitHub")
+              if (root.ship.vercelAuth) on.push("Vercel")
+              if (root.ship.herokuAuth) on.push("Heroku")
+              return on.length ? on.join(", ") : "nothing"
+            }
+            color: root.ship && !root.ship.githubAuth ? root.urgent : root.foreground
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
           }
         }
-        Button {
-          text: "Heroku"
-          bordered: true
-          foreground: root.foreground
-          accent: Color.accent
-          fontFamily: root.fontFamily
-          onClicked: {
-            Quickshell.execDetached(["xdg-open", "https://dashboard.heroku.com/apps"])
-            root.close()
+
+        Row {
+          width: parent.width
+          spacing: Style.space(6)
+          Button {
+            text: root.showArchived ? "Back"
+                  : (root.archivedCount > 0 ? "Archived (" + root.archivedCount + ")" : "Archived")
+            bordered: true
+            foreground: root.foreground
+            accent: Color.accent
+            fontFamily: root.fontFamily
+            onClicked: root.showArchived = !root.showArchived
+          }
+          Button {
+            text: "Refresh"
+            bordered: true
+            foreground: root.foreground
+            accent: Color.accent
+            fontFamily: root.fontFamily
+            onClicked: if (root.ship) root.ship.refresh()
+          }
+          Button {
+            visible: !root.showArchived
+            text: "Vercel"
+            bordered: true
+            foreground: root.foreground
+            accent: Color.accent
+            fontFamily: root.fontFamily
+            onClicked: {
+              Quickshell.execDetached(["xdg-open", "https://vercel.com/dashboard"])
+              root.close()
+            }
+          }
+          Button {
+            visible: !root.showArchived
+            text: "Heroku"
+            bordered: true
+            foreground: root.foreground
+            accent: Color.accent
+            fontFamily: root.fontFamily
+            onClicked: {
+              Quickshell.execDetached(["xdg-open", "https://dashboard.heroku.com/apps"])
+              root.close()
+            }
           }
         }
       }

@@ -22,6 +22,11 @@ Item {
   // ------------------------------------------------------------------- state
   property string state: "unknown"   // ok | building | failed | unpushed | empty
   property var projects: []
+  // Watched but not polled. They still carry a push time, which rides along in
+  // the GitHub query made for every repo at once, so an archived project can
+  // be restored on the strength of having just moved.
+  property var archived: []
+  property int archivedCount: 0
   property int total: 0
   property int failedCount: 0
   property int buildingCount: 0
@@ -47,6 +52,12 @@ Item {
     Quickshell.execDetached([bin].concat(args))
   }
   function openProject(name, where) { run(["open", String(name), String(where || "github")]) }
+  function archive(name) { run(["archive", String(name)]); settle.restart() }
+  function unarchive(name) { run(["unarchive", String(name)]); settle.restart() }
+
+  // The list files are rewritten by the command, so the next status has to come
+  // from disk rather than from what is already in memory.
+  Timer { id: settle; interval: 600; onTriggered: root.refresh() }
 
   // ------------------------------------------------------------- formatting
   function ago(epoch) {
@@ -141,6 +152,8 @@ Item {
         root.reconcile(next)
         root.state = String(s.state || "unknown")
         root.projects = next
+        root.archived = Array.isArray(s.archived) ? s.archived : []
+        root.archivedCount = Number(s.counts ? s.counts.archived : 0) || 0
         root.total = Number(s.counts ? s.counts.total : 0) || 0
         root.failedCount = Number(s.counts ? s.counts.failed : 0) || 0
         root.buildingCount = Number(s.counts ? s.counts.building : 0) || 0
@@ -164,6 +177,8 @@ Item {
                               unpushed: root.unpushedCount })
     }
     function refresh(): string { root.refresh(); return "ok" }
+    function archive(name: string): string { root.archive(name); return "ok" }
+    function unarchive(name: string): string { root.unarchive(name); return "ok" }
     function open(name: string): string { root.openProject(name, "github"); return "ok" }
   }
 }
